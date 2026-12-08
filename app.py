@@ -4,6 +4,11 @@ Tabs: Key facts (the 20 extracted fields with their evidence), Search documents 
 Ask a question (cited answers), Add a bid (upload a new folder; not in the public demo), How well it works
 (retrieval and extraction evaluation). The UI calls the same service layer as the CLI and the REST API.
 
+The audience is two people at once: a visitor who has never read a tender in their life and needs to see what
+this is within half a minute, and a bid team member looking for one specific fact. So the page leads with
+plain-language orientation and the few facts a bid is won or lost on (deadline, how to submit, bond,
+paperwork), and keeps the detail - every field, every passage, the evaluation - one click below that.
+
 BID_INTEL_DEMO=1 turns it into a safe public demo: tracing is forced off and re-running extraction on the
 bundled bids is hidden, so a visitor cannot overwrite them. Demo mode is also forced on when the app runs on
 Streamlit Community Cloud.
@@ -134,20 +139,31 @@ LABELS = {
     "Product": "Products and quantities", "Product Specification": "Technical specifications",
     "Bid Summary": "Summary",
 }
+# The four facts a bid team decides on first: can we meet the date, can we physically submit, do we have to
+# put money up, and what paperwork comes with it.
+HEADLINE = ["Due Date", "Bid Submission Type", "Bid Bond Requirement", "Any Additional Documentation Required"]
+# (group title, why a bid team cares, field names). Ordered by what is checked first; identity comes last
+# because it is already in the bid header above.
 GROUPS = [
-    ("Who and what", ["Bid Number", "Title", "company_name", "contact_info"]),
-    ("Dates and how to submit", ["Due Date", "Bid Submission Type", "Pre Bid Meeting", "Delivery Date"]),
-    ("Contract, money and paperwork", ["Term of Bid", "Bid Bond Requirement", "Payment Terms",
-                                       "Any Additional Documentation Required", "Contract or Cooperative to use"]),
-    ("Products", ["Product", "Product Specification", "Model_no", "Part_no", "MFG for Registration",
-                  "Installation"]),
+    ("Deadlines and how to submit", "Miss any of these and the bid is dead on arrival.",
+     ["Due Date", "Bid Submission Type", "Pre Bid Meeting", "Delivery Date"]),
+    ("Money, contract and paperwork", "What it costs to enter, how long it runs, what has to be signed.",
+     ["Bid Bond Requirement", "Payment Terms", "Any Additional Documentation Required", "Term of Bid",
+      "Contract or Cooperative to use"]),
+    ("What they are buying", "Matched against what you can actually supply.",
+     ["Product", "Product Specification", "Model_no", "Part_no", "MFG for Registration", "Installation"]),
+    ("Who issued it", "Who to call, and the number to quote.",
+     ["Bid Number", "Title", "company_name", "contact_info"]),
 ]
 DOC_TYPES = {"bid_page": "Bid portal page", "rfp": "Main RFP document", "addendum": "Addendum (change notice)",
              "specs": "Specification sheet", "affidavit": "Affidavit / form"}
+DOC_SHORT = {"bid_page": "portal page", "rfp": "RFP", "addendum": "addendum", "specs": "spec sheet",
+             "affidavit": "affidavit"}
 SEARCH_METHODS = {"hybrid": "Smart: keywords + meaning", "bm25": "Exact keywords", "dense": "Meaning only"}
 METHOD_NAMES = {"bm25": "Exact keywords", "bm25 + query expansion": "Keywords + synonyms",
                 "dense (bge-small)": "Meaning only", "hybrid RRF": "Smart (keywords + meaning)",
                 "hybrid RRF + cross-encoder rerank": "Smart + re-ranker"}
+EVAL_MODES = {"rules": "Rule-based extractors", "llm": "AI extraction"}
 
 
 def doc_label(file: str | None, doc_type: str | None = None) -> str:
@@ -176,9 +192,42 @@ def highlight(text: str, terms: list[str]) -> str:
     return out
 
 
-PASSAGE_CSS = ("<style>.passage{line-height:1.6;font-size:0.95rem;}"
-               ".passage mark{background:rgba(57,135,229,.25);color:inherit;padding:0 .15em;border-radius:3px;}"
-               "</style>")
+# One stylesheet for the whole page. Citations are the thing that makes this more than a chatbot, so they get
+# a visual treatment of their own instead of grey caption text. Colours are rgba over the theme background and
+# inherit their text colour, so the same rules work in light and dark.
+UI_CSS = (
+    "<style>"
+    ".passage{line-height:1.6;font-size:0.95rem;}"
+    ".passage mark{background:rgba(57,135,229,.25);color:inherit;padding:0 .15em;border-radius:3px;}"
+    ".cites{display:flex;flex-wrap:wrap;gap:.4rem;margin:.1rem 0 .2rem;}"
+    ".cite{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.45em;font-size:.82rem;"
+    "line-height:1.5;background:rgba(57,135,229,.10);border:1px solid rgba(57,135,229,.35);"
+    "border-radius:6px;padding:.22em .6em;color:inherit;}"
+    ".cite .k{text-transform:uppercase;letter-spacing:.07em;font-size:.65rem;font-weight:700;opacity:.65;}"
+    ".cite .d{font-weight:600;}"
+    ".quote{border-left:3px solid rgba(57,135,229,.45);padding-left:.9rem;margin:.55rem 0 .15rem;}"
+    "</style>"
+)
+
+
+def cite(file: str | None, page, doc_type: str | None = None, bid_id: str | None = None,
+         note: str | None = None) -> str:
+    """One citation chip: which file, which page. The differentiator, so it is shown, not hidden."""
+    if not file:
+        return ""
+    bits = [f"<span class='d'>{html.escape(doc_label(file, doc_type))}</span>",
+            f"page {html.escape(str(page))}"]
+    if doc_type and doc_type in DOC_TYPES:
+        bits.append(html.escape(DOC_SHORT.get(doc_type, doc_type)))
+    if bid_id:
+        bits.append(html.escape(str(bid_id)))
+    if note:
+        bits.append(html.escape(str(note)))
+    return "<span class='cite'><span class='k'>source</span>" + " &middot; ".join(bits) + "</span>"
+
+
+def cites(chips: list[str]) -> str:
+    return "<div class='cites'>" + "".join(c for c in chips if c) + "</div>"
 
 
 def theme_type() -> str:
@@ -222,10 +271,42 @@ def bid_label(bid: str) -> str:
     return f"{bid} · {org} · {title}" if org else f"{bid} · {title}"
 
 
+def bid_org(bid: str) -> str:
+    r = load_record(bid)
+    return (r or {}).get("fields", {}).get("company_name", {}).get("value") or ""
+
+
 def status_of(f: dict) -> str:
     if f["value"] is None:
         return "Not in the documents"
     return "Verified" if f["validated"] else "Needs review"
+
+
+def doc_mix(record: dict | None) -> str:
+    """"1 portal page, 1 RFP, 2 addendums" - tells a visitor what a bid folder actually contains."""
+    counts: dict[str, int] = {}
+    for d in (record or {}).get("ingestion", []):
+        counts[d.get("doc_type", "other")] = counts.get(d.get("doc_type", "other"), 0) + 1
+    parts = []
+    for t in DOC_SHORT:
+        n = counts.get(t, 0)
+        if n:
+            parts.append(f"{n} {DOC_SHORT[t]}" + ("s" if n > 1 else ""))
+    return ", ".join(parts)
+
+
+def corpus_stats() -> tuple[int, int, int]:
+    """Bids, documents and pages currently loaded - the concrete size of what was read."""
+    ids = bid_ids()
+    docs = pages = 0
+    for b in ids:
+        ing = (load_record(b) or {}).get("ingestion") or []
+        if ing:
+            docs += len(ing)
+            pages += sum(int(d.get("pages") or 0) for d in ing)
+        else:
+            docs += sum(1 for f in (service.FOLDERS / b).iterdir() if f.is_file())
+    return len(ids), docs, pages
 
 
 # ------------------------------------------------------------------ sidebar
@@ -274,9 +355,31 @@ with st.sidebar:
 _booting.empty()  # ready: remove the start-up notice
 
 # ------------------------------------------------------------------ header
+st.html(UI_CSS)
 st.title("Bid Document Analyzer")
-st.markdown("Explore real public tenders: see the **key facts** the AI agents extracted, **search** every "
-            "document, and **ask questions**. Every answer shows the document and page it came from.")
+st.markdown("##### Reads an entire public tender folder and turns it into a record you can check - "
+            "every fact linked to the file and page it came from.")
+
+n_bids, n_docs, n_pages = corpus_stats()
+with st.container(border=True):
+    h1, h2, h3 = st.columns(3)
+    with h1:
+        st.markdown("**:material/folder_open: What a bid looks like**")
+        st.markdown("A public tender arrives as a folder of files: the portal listing, the RFP itself, "
+                    "addendums that quietly change it, spec sheets and affidavits to sign. Hundreds of pages "
+                    "for a handful of facts that decide whether you bid at all.")
+    with h2:
+        st.markdown("**:material/fact_check: What this does with it**")
+        st.markdown("Reads every page and fills in the same **20 facts for every bid** - deadline, how to "
+                    "submit, bond, required forms, products and specs - then re-checks each value against the "
+                    "passage it came from.")
+    with h3:
+        st.markdown("**:material/format_quote: Why you can act on it**")
+        st.markdown("Every value carries **its file and page number**, so any fact can be verified in seconds. "
+                    "When a fact is not in the documents it says so instead of guessing.")
+    st.caption(f":material/inventory_2: Loaded right now: **{n_bids} real tenders** · {n_docs} documents · "
+               f"{n_pages} pages · {chunks} searchable passages")
+
 sign_in_box()
 
 # The LLM flag is read at call time, so it can follow the session: anonymous visitors get cited
@@ -294,6 +397,15 @@ if DEMO and not signed_in():
 elif DEMO:
     st.success("**Signed in.** AI answers are on and you can upload a bid under *Add a bid*.",
                icon=":material/lock_open:")
+
+st.markdown("**New here? Thirty seconds:** open **Key facts** below and pick a bid - that is the whole output "
+            "on one screen. Then go to **Ask a question** and try *\"When is the submission deadline for Bid1 "
+            "after all addendums?\"* The portal page gives one date; Addendum 2 moved it, and the answer "
+            "follows the change and shows you the page that made it.")
+st.caption("**Which tab do I want?** · **Key facts**: the finished record for one bid. · "
+           "**Search documents**: find the exact wording on a page, in the document's own words. · "
+           "**Ask a question**: get an answer written back to you, with its sources. · "
+           "**How well it works**: how often it is right, measured.")
 
 TAB_LABELS = [":material/fact_check: Key facts", ":material/search: Search documents",
               ":material/forum: Ask a question", ":material/upload_file: Add a bid",
@@ -327,6 +439,49 @@ with tab_facts:
         fields = record["fields"]
         v = record["validation"]
         changes = record.get("addendum_changes", [])
+
+        # who issued it, so the facts below need no introduction
+        st.subheader(clean(fields.get("Title", {}).get("value")) or bid)
+        org = fields.get("company_name", {}).get("value") or "Unknown issuer"
+        number = fields.get("Bid Number", {}).get("value") or "—"
+        contact = clean(fields.get("contact_info", {}).get("value")) or "not stated"
+        mix = doc_mix(record)
+        pages = sum(int(d.get("pages") or 0) for d in record.get("ingestion", []))
+        st.markdown(f"**{org}** · bid number **{number}** · contact: {contact}")
+        st.caption(f":material/folder_open: Read from {mix or 'the uploaded files'}"
+                   f"{f' - {pages} pages in total' if pages else ''}")
+
+        st.markdown("**The four facts a bid team checks first**")
+        cards = st.columns(len(HEADLINE))
+        for col, name in zip(cards, HEADLINE):
+            f = fields.get(name, {})
+            with col.container(border=True, height="stretch"):
+                st.caption(LABELS[name])
+                val = clean(f.get("value"))
+                if val:
+                    st.markdown(f"**{val[:180] + ('...' if len(val) > 180 else '')}**")
+                else:
+                    st.markdown("_Not stated in the documents_")
+                    st.caption("The agents searched for it and found nothing, so nothing was invented.")
+                if f.get("sources"):
+                    s0 = f["sources"][0]
+                    extra = len(f["sources"]) - 1
+                    st.html(cite(s0["file"], s0["page"], s0["doc_type"],
+                                 note=f"+{extra} more" if extra > 0 else None))
+                if name == "Due Date" and str(f.get("notes", "")).lower().find("addendum") >= 0:
+                    st.badge("Changed by an addendum", icon=":material/edit_note:", color="orange")
+
+        summary = fields.get("Bid Summary", {})
+        if summary.get("value"):
+            with st.container(border=True):
+                st.markdown("**The bid in a paragraph**")
+                st.markdown(summary["value"])
+                written_by_ai = str(summary.get("notes", "")).startswith("generated by")
+                st.caption("Written by AI (Gemini) from the verified facts - it can only use facts that were "
+                           "already checked against a source" if written_by_ai
+                           else "Assembled from the verified facts")
+
+        st.markdown("**How much of this was checked**")
         b1, b2, b3, b4 = st.columns([1, 1, 1, 1])
         with b1:
             st.badge(f"{v['passed']} facts verified", icon=":material/check_circle:", color="green")
@@ -337,34 +492,16 @@ with tab_facts:
                 st.badge(f"{v['failed']} need review", icon=":material/warning:", color="orange")
         with b4:
             st.badge(f"{len(changes)} addendum changes", icon=":material/edit_note:", color="blue")
+        st.caption("**Verified** means the extracted value was found again in the passage cited beside it. "
+                   "**Not in the documents** means the agents looked and found nothing - a blank is a result, "
+                   "not a failure. **Needs review** means the value and its passage disagree, so a human "
+                   "should look.")
 
-        # headline cards
-        cards = st.columns(4)
-        for col, name in zip(cards, ["Due Date", "Bid Submission Type", "company_name", "contact_info"]):
-            f = fields.get(name, {})
-            with col.container(border=True, height="stretch"):
-                st.caption(LABELS[name])
-                val = clean(f.get("value"))
-                st.markdown(f"**{val[:160] + ('...' if len(val) > 160 else '')}**" if val else "_Not stated_")
-                if f.get("sources"):
-                    s0 = f["sources"][0]
-                    st.caption(f":material/description: {doc_label(s0['file'], s0['doc_type'])} · p.{s0['page']}")
-                if name == "Due Date" and str(f.get("notes", "")).lower().find("addendum") >= 0:
-                    st.caption(":material/edit_note: Updated by an addendum")
-
-        summary = fields.get("Bid Summary", {})
-        if summary.get("value"):
-            with st.container(border=True):
-                st.markdown("**Summary**")
-                st.markdown(summary["value"])
-                written_by_ai = str(summary.get("notes", "")).startswith("generated by")
-                st.caption("Written by AI (Gemini) from the verified facts" if written_by_ai
-                           else "Assembled from the verified facts")
-
-        st.subheader("All key facts")
-        st.caption("Each fact links to the document and page it was taken from. Verified = the value was found "
-                   "in its cited passage. Not in the documents = the system did not guess.")
-        for group, names in GROUPS:
+        st.subheader("Every extracted fact")
+        st.caption("The same 20 fields are extracted for every bid, so two tenders can be compared side by "
+                   "side. Nineteen are below; the twentieth is the summary paragraph above. Every row names "
+                   "the file and page its value came from.")
+        for group, why, names in GROUPS:
             rows = []
             for name in names:
                 f = fields.get(name)
@@ -373,37 +510,57 @@ with tab_facts:
                 s0 = f["sources"][0] if f["sources"] else None
                 rows.append({"Fact": LABELS.get(name, name), "Value": clean(f["value"]) or "—",
                              "Status": status_of(f), "Confidence": round(100 * f["confidence"]),
-                             "Source": f"{doc_label(s0['file'], s0['doc_type'])} · p.{s0['page']}" if s0 else "—"})
-            st.markdown(f"**{group}**")
+                             "Found in": f"{doc_label(s0['file'], s0['doc_type'])} · p.{s0['page']}" if s0 else "—"})
+            st.markdown(f"**{group}** · :gray[{why}]")
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
                 "Fact": st.column_config.TextColumn(width="small"),
-                "Value": st.column_config.TextColumn(width="large"),
-                "Status": st.column_config.TextColumn(width="small"),
+                "Value": st.column_config.TextColumn(width="large",
+                                                     help="What the agents extracted, exactly as the documents "
+                                                          "put it."),
+                "Status": st.column_config.TextColumn(width="small",
+                                                      help="Verified: found again in the cited passage. "
+                                                           "Needs review: the value and its passage disagree. "
+                                                           "Not in the documents: nothing was found, and "
+                                                           "nothing was guessed."),
                 "Confidence": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%",
-                                                              width="small"),
-                "Source": st.column_config.TextColumn(width="medium"),
+                                                              width="small",
+                                                              help="How strong the evidence was: a labelled "
+                                                                   "field on the portal page or a top-ranked "
+                                                                   "exact match scores high; a value found "
+                                                                   "further down the results scores lower."),
+                "Found in": st.column_config.TextColumn(width="medium",
+                                                        help="The file and page. Open 'See the evidence' below "
+                                                             "to read the passage itself."),
             })
 
-        st.subheader("Check the evidence")
-        st.caption("Pick a fact to see the exact passage it came from.")
-        names = [n for _, group_names in GROUPS for n in group_names if n in fields]
+        st.subheader("See the evidence behind any fact")
+        st.caption("This is the part that matters: pick a fact and read the exact sentence it was taken from, "
+                   "with your value highlighted in it. Nothing here comes from the model's memory.")
+        names = [n for _, _, group_names in GROUPS for n in group_names if n in fields]
         field = st.selectbox("Fact", names, format_func=lambda n: LABELS.get(n, n), key="evidence_field")
         f = fields[field]
         st.markdown(f"**{LABELS.get(field, field)}:** {clean(f['value']) or '_Not stated in the documents_'}")
         st.caption(f"{status_of(f)} · confidence {round(100 * f['confidence'])}% · {f['notes']}")
-        st.html(PASSAGE_CSS)
+        if not f["sources"]:
+            st.info("No passage to show: the agents searched the whole folder for this one and found nothing, "
+                    "so the field was left empty rather than filled with a plausible guess.",
+                    icon=":material/search_off:")
         for s in f["sources"]:
             with st.container(border=True):
-                st.markdown(f":material/description: **{doc_label(s['file'], s['doc_type'])}** · page {s['page']}"
-                            f" · {DOC_TYPES.get(s['doc_type'], s['doc_type'])}")
-                st.html(f"<div class='passage'>{highlight(s['evidence'], (f['value'] or '').split(';')[:1])}</div>")
+                st.html(cite(s["file"], s["page"], s["doc_type"]))
+                st.html(f"<div class='passage quote'>"
+                        f"{highlight(s['evidence'], (f['value'] or '').split(';')[:1])}</div>")
 
         if changes:
-            with st.expander(f"What the addendums changed ({len(changes)})"):
+            with st.expander(f"What the addendums changed ({len(changes)}) - and why the deadline above may "
+                             f"differ from the portal page"):
+                st.caption("Addendums are issued after the RFP and silently override it. Each line below was "
+                           "found in an addendum and applied to the facts above.")
                 st.dataframe(pd.DataFrame([{"Addendum": c["addendum"], "Page": c["page"], "Change": c["change"]}
                                            for c in changes]), hide_index=True, width="stretch")
         st.download_button("Download all facts (JSON)", json.dumps(record, indent=2, ensure_ascii=False),
-                           file_name=f"{bid}.json", mime="application/json", icon=":material/download:")
+                           file_name=f"{bid}.json", mime="application/json", icon=":material/download:",
+                           help="The whole record, citations included - the same shape the REST API returns.")
 
 # ------------------------------------------------------------------ search
 SEARCH_EXAMPLES = ["bid bond", "delivery within days of award", "required affidavits", "Latitude 5550",
@@ -416,7 +573,11 @@ def _use_search_example() -> None:
 
 
 with tab_search:
-    st.markdown("Type a few words. Each result shows the passage, the document and the page.")
+    st.markdown("**Search finds the passages themselves**, in the document's own words, so you can read the "
+                "original wording and quote it. If you would rather have the answer written back to you, "
+                "use *Ask a question*.")
+    st.caption("Type a few words - not a full question. Each result shows the passage, the document and the "
+               "page, best match first.")
     st.pills("Try an example", SEARCH_EXAMPLES, key="search_example", on_change=_use_search_example)
     q = st.text_input("Search the bid documents", key="search_q", placeholder="e.g. bid bond")
     c1, c2 = st.columns([1, 2])
@@ -439,7 +600,6 @@ with tab_search:
             st.warning("No matching passages. Try fewer or different words.", icon=":material/search_off:")
         else:
             st.caption(f"{len(hits)} passages, best match first")
-            st.html(PASSAGE_CSS)
             terms = re.findall(r"[A-Za-z0-9.\-]+", q)
             for h in hits:
                 with st.container(border=True):
@@ -449,8 +609,8 @@ with tab_search:
                         t1, t2 = st.columns(2)
                         t1.badge(h["bid_id"], icon=":material/folder:", color="gray")
                         t2.badge(DOC_TYPES.get(h["doc_type"], h["doc_type"]), color="blue")
-                    st.html(f"<div class='passage'>{highlight(h['text'][:900], terms)}</div>")
-                    st.caption("Best match" if h["rank"] == 1 else "Related passage",
+                    st.html(f"<div class='passage quote'>{highlight(h['text'][:900], terms)}</div>")
+                    st.caption("Best match for your words" if h["rank"] == 1 else "Also relevant",
                                help=f"Raw ranking score: {h['score']} (only meaningful for comparing results "
                                     "of the same search).")
 
@@ -460,9 +620,9 @@ ASK_EXAMPLES = ["When is the submission deadline for Bid1 after all addendums?",
                 "What is the delivery requirement for Bid2?",
                 "Who is the procurement contact for Bid1?",
                 "Is a bid bond required for Bid1 or Bid2?"]
-ANSWER_SOURCE = {"llm": ":material/smart_toy: Written by AI from the passages below",
-                 "record": ":material/fact_check: From the verified key facts",
-                 "extractive": ":material/format_quote: Closest sentences from the documents",
+ANSWER_SOURCE = {"llm": ":material/smart_toy: Written by the AI, using only the cited passages",
+                 "record": ":material/fact_check: Taken from the verified key facts",
+                 "extractive": ":material/format_quote: Quoted straight from the documents, no AI writing",
                  "not_found": ":material/search_off: Nothing relevant was found in the documents"}
 
 
@@ -479,8 +639,7 @@ def render_answer(r: dict) -> None:
             st.markdown(f"**{f['bid_id']} · {LABELS.get(f['field'], f['field'])}**")
             st.markdown(clean(f["value"]) if f["value"] else "_Not stated in the documents._")
             if f["file"]:
-                st.caption(f":material/description: {doc_label(f['file'])} · page {f['page']}"
-                           + (f" · {f['note']}" if f["note"] else ""))
+                st.html(cite(f["file"], f["page"], note=f["note"] or None))
         if r.get("supporting"):
             with st.expander("Supporting sentences from the documents"):
                 st.markdown(r["supporting"])
@@ -490,16 +649,23 @@ def render_answer(r: dict) -> None:
         st.markdown(r["answer"])
     st.caption(ANSWER_SOURCE.get(kind, ""))
     if r.get("citations"):
-        with st.expander(f"Sources ({len(r['citations'])})"):
-            for c in r["citations"]:
-                st.markdown(f"**[{c['n']}]** {doc_label(c['file'])} · page {c['page']} · `{c['bid_id']}`")
+        # Shown, not tucked into an expander: the sources are the point of the answer.
+        st.html(cites([cite(c["file"], c["page"], bid_id=c["bid_id"]) for c in r["citations"][:6]]))
+        if len(r["citations"]) > 6:
+            with st.expander(f"All sources ({len(r['citations'])})"):
+                for c in r["citations"]:
+                    st.markdown(f"**[{c['n']}]** {doc_label(c['file'])} · page {c['page']} · `{c['bid_id']}`")
     if r.get("trace_url"):
         st.markdown(f"[See how this answer was produced (Langfuse trace)]({r['trace_url']})")
 
 
 with tab_ask:
-    st.markdown("Ask in plain English. Answers come only from the documents and show where they came from. "
-                "Mention a bid (\"Bid2\", \"the Dell laptop bid\") to focus on it, or \"both bids\" to compare.")
+    st.markdown("**Ask gets you an answer in words**, assembled only from these documents and shown with the "
+                "file and page behind it. If you would rather read the original passages yourself, use "
+                "*Search documents*.")
+    st.caption("Ask in plain English. Mention a bid (\"Bid2\", \"the Dell laptop bid\") to focus on one, or "
+               "\"both bids\" to compare them. Every answer says where it came from: the verified facts, the "
+               "documents themselves, or AI writing over the cited passages.")
     st.pills("Try a question", ASK_EXAMPLES, key="ask_example", on_change=_use_ask_example)
     if "chat" not in st.session_state:
         st.session_state.chat = []
@@ -525,6 +691,8 @@ if tab_add is not None:
     with tab_add:
         st.markdown("Upload the files of **one** bid (portal page, RFP, addendums, spec sheets, affidavits). "
                     "They are saved as a new bid, indexed, and read by the AI agents. No code changes needed.")
+        st.caption("Indexing and extraction run while you wait - about a minute for a typical folder. When it "
+                   "finishes, the new bid appears in the *Key facts* list alongside the bundled ones.")
         if DEMO:
             left = quota.uploads_left()
             st.warning(
@@ -575,15 +743,34 @@ if tab_add is not None:
 
 # ------------------------------------------------------------------ how well it works
 with tab_eval:
-    st.markdown("Two tests show how reliable the system is. Both use answers checked by hand against the "
-                "documents.")
-    st.subheader("1. Does search find the right page?")
+    st.markdown("Anything that reads documents for you is only useful if you can tell when it is wrong. "
+                "So both halves of the system - finding the right page, and reading the right value off it - "
+                "are measured against answers written out by hand from these documents.")
+    st.caption("Both tests run from the command line and write the files this page reads, so the numbers "
+               "below are the last real run, not a claim.")
+
+    st.subheader("1. Does the search find the right page?")
     rpath = ROOT / "eval" / "retrieval_results.json"
     if rpath.exists():
         rows = json.loads(rpath.read_text(encoding="utf-8"))["configs"]
         n_q = rows[0]["questions"] if rows else 0
-        st.markdown(f"We asked **{n_q} test questions** whose correct page we know. The chart shows how often "
-                    "each search method ranks the correct page **first**.")
+        st.markdown(f"**The test.** {n_q} questions about these bids, each one marked by hand with the single "
+                    f"page that answers it. Every question is run through the search, and we look at where "
+                    f"that page lands in the results. A fact can only be extracted from a page the search "
+                    f"found, so this number sets the ceiling for everything else.")
+        best_row = max(rows, key=lambda r: r["Recall@1"])
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Right page ranked **first**", f"{best_row['Recall@1']:.0%}",
+                  f"{round(best_row['Recall@1'] * n_q)} of {n_q} questions", delta_color="off",
+                  help="The very first result was the correct page - no scrolling, no second guess.")
+        m2.metric("Right page in the **top 3**", f"{best_row['Recall@3']:.0%}",
+                  f"{round(best_row['Recall@3'] * n_q)} of {n_q} questions", delta_color="off",
+                  help="The correct page was somewhere in the first three results.")
+        m3.metric("Time per search", f"{best_row['ms_per_query']:.0f} ms", "on a plain CPU, no GPU",
+                  delta_color="off", help="Measured over the same 20 questions.")
+        st.caption(f"Using the default search method: **{METHOD_NAMES.get(best_row['config'], best_row['config'])}**.")
+
+        st.markdown("**Every method we tried, and how often it put the right page first**")
         import altair as alt
         dark = theme_type() == "dark"
         hi, lo = ("#3987e5", "#184f95") if dark else ("#2a78d6", "#86b6ef")  # validated: same hue, both themes
@@ -607,7 +794,21 @@ with tab_eval:
         st.altair_chart(chart, width="stretch", theme=None)
         best = df.loc[df["Top-1"].idxmax(), "Method"]
         st.caption(f"**{best}** is the default because it ranks the right page first most often. The extra "
-                   "re-ranker finds every right page within the top 5 but ranks it first less often, so it is off.")
+                   "re-ranker finds every right page within the top 5 but ranks it first less often, so it is "
+                   "off by default - you can switch it on under *Advanced search settings*.")
+        with st.expander("What these numbers are called, in plain words"):
+            st.markdown(
+                "- **Ranked first** (*Recall@1* in the table below) - the share of questions where the "
+                "correct page was the very first result. The number that matters most here, because the "
+                "extraction agents read the top result.\n"
+                "- **In the top 3 / top 5** (*Recall@3*, *Recall@5*) - the share where the correct page was "
+                "anywhere in the first three or five results. A person scanning results would still find it.\n"
+                "- **MRR** (*mean reciprocal rank*) - one number for the whole list. Each question scores "
+                "1 if the right page was first, 1/2 if second, 1/3 if third, and the scores are averaged. "
+                "1.0 would mean the right page is always first; 0.88 means it is usually first and almost "
+                "never far down.\n"
+                "- **Twenty questions is a small test set.** It is enough to choose between search methods, "
+                "not enough to quote a precision to three decimal places.")
         with st.expander("Full results table"):
             st.dataframe(pd.DataFrame(rows).rename(columns={"config": "Configuration"}), hide_index=True,
                          width="stretch")
@@ -618,16 +819,23 @@ with tab_eval:
     epath = ROOT / "eval" / "extraction_results.json"
     if epath.exists():
         res = json.loads(epath.read_text(encoding="utf-8"))
-        st.markdown("Every fact was compared with an answer written by hand from the documents. Facts that are "
-                    "genuinely ambiguous in the documents are not scored.")
+        st.markdown("**The test.** Every one of the 20 fields was written out by hand from the documents "
+                    "first, then compared with what the system produced. Fields that are genuinely ambiguous "
+                    "in the documents - where two readers would disagree - are left out of the score rather "
+                    "than counted as wins.")
         for mode, per in res.items():
-            cols = st.columns(len(per) + 1)
             total_c = sum(r["correct"] for r in per.values())
             total_n = sum(r["scored"] for r in per.values())
-            cols[0].metric(f"All bids ({mode})", f"{total_c} / {total_n}", f"{total_c / total_n:.0%} correct",
+            st.markdown(f"**{EVAL_MODES.get(mode, mode)}** - {total_c} of {total_n} scored facts matched the "
+                        f"hand-written answer.")
+            cols = st.columns(len(per) + 1)
+            cols[0].metric("All bids", f"{total_c / total_n:.0%}", f"{total_c} of {total_n} facts",
                            delta_color="off")
             for col, (b, r) in zip(cols[1:], per.items()):
-                col.metric(b, f"{r['correct']} / {r['scored']}", f"{r['accuracy']:.0%} correct", delta_color="off")
-        st.caption("The rule-based extractors were written while reading these two bids, so this score is "
-                   "optimistic; the AI extraction layer is what generalises to new bids. "
-                   "`python -m bid_intel eval-extraction`")
+                col.metric(b, f"{r['accuracy']:.0%}", f"{r['correct']} of {r['scored']} facts",
+                           delta_color="off", help=bid_org(b) or None)
+        st.caption("**Read this with the caveat:** the rule-based extractors were written while reading these "
+                   "two bids, so this score is optimistic - it says the pipeline works end to end, not that it "
+                   "will score 97% on a tender nobody has seen. The AI extraction layer is the part that "
+                   "generalises, and the citation on every value is what lets you check a bid it has never "
+                   "met. `python -m bid_intel eval-extraction`")
