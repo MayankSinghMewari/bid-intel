@@ -18,7 +18,6 @@ That spends the owner's model quota, so it is off unless explicitly set.
 """
 from __future__ import annotations
 
-import hmac
 import html
 import json
 import os
@@ -52,17 +51,7 @@ def _demo_mode() -> bool:
     return Path(__file__).resolve().as_posix().startswith("/mount/src/")
 
 
-def _upload_password() -> str:
-    """Shared passphrase that unlocks uploading. No password set means no uploading."""
-    try:
-        from_secrets = str(st.secrets.get("BID_INTEL_UPLOAD_PASSWORD", "") or "")
-    except Exception:
-        from_secrets = ""
-    return (os.environ.get("BID_INTEL_UPLOAD_PASSWORD", "") or from_secrets).strip()
-
-
 DEMO = _demo_mode()
-UPLOAD_PASSWORD = _upload_password()
 
 # Generous, but not unbounded: Community Cloud gives the app a small amount of memory, and one
 # oversized upload takes the instance down for everybody.
@@ -83,47 +72,6 @@ _booting.info("**Starting up...** loading the search engine. After a restart the
 from bid_intel import llm, observability, quota, service  # noqa: E402
 from bid_intel.agents import dedupe_parts  # noqa: E402
 
-
-def signed_in() -> bool:
-    return bool(st.session_state.get("authed"))
-
-
-def sign_in_box() -> None:
-    """Passphrase gate for uploading.
-
-    A shared passphrase rather than accounts: there is one owner, the only
-    thing behind the gate is "may spend my model quota", and a user table
-    would be more to get wrong than it is worth.
-    """
-    if not UPLOAD_PASSWORD:
-        st.sidebar.caption("Uploading is disabled on this deployment.")
-        return
-
-    if signed_in():
-        st.sidebar.success("Signed in - you can upload bids.", icon=":material/lock_open:")
-        if st.sidebar.button("Sign out", icon=":material/logout:"):
-            st.session_state.authed = False
-            st.rerun()
-        return
-
-    with st.sidebar:
-        st.markdown("##### Sign in to upload")
-        st.caption("Browsing and searching need no sign-in. Uploading does, because it runs the AI "
-                   "models on the owner's account.")
-        with st.form("signin", clear_on_submit=True):
-            entered = st.text_input("Access passphrase", type="password")
-            if st.form_submit_button("Sign in", icon=":material/login:"):
-                tries = st.session_state.get("signin_tries", 0)
-                if tries >= 6:
-                    st.error("Too many attempts. Reload the page to try again.")
-                # compare_digest so a wrong guess takes the same time as a right one
-                elif hmac.compare_digest(entered.strip(), UPLOAD_PASSWORD):
-                    st.session_state.authed = True
-                    st.session_state.signin_tries = 0
-                    st.rerun()
-                else:
-                    st.session_state.signin_tries = tries + 1
-                    st.error("That passphrase is not right.")
 
 REPO_URL = "https://github.com/MayankSinghMewari/bid-intel"
 ROOT = Path(__file__).resolve().parent
@@ -320,10 +268,7 @@ with st.sidebar:
     st.markdown("**Status**")
     st.markdown(f":material/check_circle: Search ready · {chunks} passages indexed")
     provider = llm.provider()
-    if DEMO and not signed_in():
-        st.info("Public demo: AI writing is off until you sign in. Answers come from the verified facts and "
-                "the documents themselves, with a citation on each.", icon=":material/info:")
-    elif DEMO:
+    if DEMO:
         use = quota.usage()
         st.markdown(f":material/bolt: AI calls today · {use['llm_calls']}/{use['llm_limit']}")
         st.markdown(f":material/upload_file: Uploads today · {use['uploads']}/{use['upload_limit']}")
@@ -380,23 +325,21 @@ with st.container(border=True):
     st.caption(f":material/inventory_2: Loaded right now: **{n_bids} real tenders** · {n_docs} documents · "
                f"{n_pages} pages · {chunks} searchable passages")
 
-sign_in_box()
-
-# The LLM flag is read at call time, so it can follow the session: anonymous visitors get cited
-# extractive answers, signed-in ones get AI-written answers on the owner's quota. (Streamlit shares one
+# The LLM flag is read at call time, so the day's budget can switch it off mid-session: once the
+# allowance is gone, answers fall back to cited extracts instead of failing. (Streamlit shares one
 # process across sessions, so this is set per script run rather than once at import.)
-if DEMO and not (signed_in() and quota.llm_calls_left() > 0):
+if DEMO and quota.llm_calls_left() <= 0:
     os.environ["BID_INTEL_LLM"] = "off"
 elif DEMO:
     os.environ.pop("BID_INTEL_LLM", None)
 
-if DEMO and not signed_in():
-    st.info(f"**Public demo.** Answers come from the verified facts and the documents themselves, with a "
-            f"citation on every one. Sign in on the left to upload your own bid and turn on AI-written "
-            f"answers. Code on [GitHub]({REPO_URL}).", icon=":material/visibility:")
-elif DEMO:
-    st.success("**Signed in.** AI answers are on and you can upload a bid under *Add a bid*.",
-               icon=":material/lock_open:")
+if DEMO:
+    use = quota.usage()
+    st.info(f"**Public demo.** Everything here is open: search, ask, and upload your own bid. It runs on "
+            f"the owner's AI quota, so there is a daily allowance - **{use['llm_limit'] - use['llm_calls']} "
+            f"AI answers** and **{use['upload_limit'] - use['uploads']} upload** left today, resetting at "
+            f"midnight UTC. Once it is used up answers still work, from the documents themselves. Code on "
+            f"[GitHub]({REPO_URL}).", icon=":material/visibility:")
 
 st.markdown("**New here? Thirty seconds:** open **Key facts** below and pick a bid - that is the whole output "
             "on one screen. Then go to **Ask a question** and try *\"When is the submission deadline for Bid1 "
@@ -410,8 +353,7 @@ st.caption("**Which tab do I want?** · **Key facts**: the finished record for o
 TAB_LABELS = [":material/fact_check: Key facts", ":material/search: Search documents",
               ":material/forum: Ask a question", ":material/upload_file: Add a bid",
               ":material/insights: How well it works"]
-if DEMO and not signed_in():
-    TAB_LABELS.remove(":material/upload_file: Add a bid")
+# No tab is hidden any more: the daily allowance, not a sign-in, is what keeps the demo affordable.
 tabs = dict(zip(TAB_LABELS, st.tabs(TAB_LABELS)))
 tab_facts = tabs[":material/fact_check: Key facts"]
 tab_search = tabs[":material/search: Search documents"]
@@ -716,9 +658,6 @@ if tab_add is not None:
                      disabled=blocked or not (new_id and files)):
             # The tab is hidden without a sign-in, but check again here: hiding a control is not a
             # permission check, and this one spends money.
-            if DEMO and not signed_in():
-                st.error("Sign in on the left to upload.")
-                st.stop()
             if DEMO and quota.uploads_left() <= 0:
                 st.error(f"The demo accepts {quota.upload_limit()} upload per day and today's is used. "
                          "The counter resets at midnight UTC. Run it locally from the repo for more.")

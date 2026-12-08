@@ -64,46 +64,43 @@ def test_example_question_pill_asks_it():
     assert "Mercury Affidavit" in _text(at.chat_message[1].markdown)
 
 
-def test_signed_out_demo_cannot_upload_and_never_uses_the_llm(monkeypatch):
-    """A visitor who has not signed in must not be able to spend the owner's quota."""
+def test_demo_allows_uploading_and_uses_the_llm_while_the_allowance_lasts(monkeypatch):
+    """Uploading is open; the daily allowance, not a sign-in, is the control."""
     monkeypatch.setenv("BID_INTEL_DEMO", "1")
-    monkeypatch.setenv("BID_INTEL_UPLOAD_PASSWORD", "let-me-in")
-    monkeypatch.setenv("GEMINI_API_KEY", "would-be-spent-if-the-gate-failed")
+    monkeypatch.setenv("BID_INTEL_DAILY_LLM_CALLS", "50")
     monkeypatch.delenv("BID_INTEL_LLM", raising=False)
     at = AppTest.from_file(APP, default_timeout=120).run()
     assert not at.exception
     labels = [t.label for t in at.tabs]
-    assert not any("Add a bid" in label for label in labels) and len(labels) == 4
+    assert any("Add a bid" in label for label in labels) and len(labels) == 5
+    # budget remains, so the LLM is not forced off
+    assert os.environ.get("BID_INTEL_LLM", "") != "off"
+    # re-running extraction on the bundled bids stays owner-only
     assert not any(b.label == "Run extraction" for b in at.button)
+
+
+def test_demo_stops_using_the_llm_once_the_daily_allowance_is_gone(monkeypatch, tmp_path):
+    """The budget has to actually switch the model off, not merely display a number."""
+    monkeypatch.setenv("BID_INTEL_DEMO", "1")
+    monkeypatch.setenv("BID_INTEL_DAILY_LLM_CALLS", "1")
+    monkeypatch.delenv("BID_INTEL_LLM", raising=False)
+
+    from bid_intel import quota
+    monkeypatch.setattr(quota, "STATE", tmp_path / "daily_usage.json")
+    quota.record_llm_call()  # spend the single allowed call
+    assert quota.llm_calls_left() == 0
+
+    at = AppTest.from_file(APP, default_timeout=120).run()
+    assert not at.exception
     assert os.environ["BID_INTEL_LLM"] == "off"
-    assert any("Sign in to upload" in m.value for m in at.sidebar.markdown)
 
 
-def test_uploading_is_impossible_when_no_passphrase_is_configured(monkeypatch):
-    monkeypatch.setenv("BID_INTEL_DEMO", "1")
-    monkeypatch.delenv("BID_INTEL_UPLOAD_PASSWORD", raising=False)
-    at = AppTest.from_file(APP, default_timeout=120).run()
-    assert not at.exception
-    assert not any("Add a bid" in t.label for t in at.tabs)
-    assert any("Uploading is disabled" in c.value for c in at.sidebar.caption)
+def test_the_upload_cap_is_enforced(monkeypatch, tmp_path):
+    from bid_intel import quota
+    monkeypatch.setenv("BID_INTEL_DAILY_UPLOADS", "1")
+    monkeypatch.setattr(quota, "STATE", tmp_path / "daily_usage.json")
 
+    assert quota.uploads_left() == 1
+    quota.record_upload()
+    assert quota.uploads_left() == 0
 
-def test_the_right_passphrase_unlocks_uploading(monkeypatch):
-    monkeypatch.setenv("BID_INTEL_DEMO", "1")
-    monkeypatch.setenv("BID_INTEL_UPLOAD_PASSWORD", "let-me-in")
-    at = AppTest.from_file(APP, default_timeout=120).run()
-    at.sidebar.text_input[0].set_value("let-me-in")
-    at = at.sidebar.button[0].click().run()
-    assert not at.exception
-    assert any("Add a bid" in t.label for t in at.tabs)
-
-
-def test_a_wrong_passphrase_does_not(monkeypatch):
-    monkeypatch.setenv("BID_INTEL_DEMO", "1")
-    monkeypatch.setenv("BID_INTEL_UPLOAD_PASSWORD", "let-me-in")
-    at = AppTest.from_file(APP, default_timeout=120).run()
-    at.sidebar.text_input[0].set_value("wrong")
-    at = at.sidebar.button[0].click().run()
-    assert not at.exception
-    assert not any("Add a bid" in t.label for t in at.tabs)
-    assert any("not right" in e.value for e in at.sidebar.error)
