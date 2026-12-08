@@ -4,12 +4,16 @@ Tabs: Key facts (the 20 extracted fields with their evidence), Search documents 
 Ask a question (cited answers), Add a bid (upload a new folder; not in the public demo), How well it works
 (retrieval and extraction evaluation). The UI calls the same service layer as the CLI and the REST API.
 
-BID_INTEL_DEMO=1 turns it into a safe public demo: the LLM and tracing are forced off (strangers cannot spend
-the owner's quota) and write actions (upload, re-run extraction) are hidden. Demo mode is also forced on when
-the app runs on Streamlit Community Cloud.
+BID_INTEL_DEMO=1 turns it into a safe public demo: tracing is forced off and re-running extraction on the
+bundled bids is hidden, so a visitor cannot overwrite them. Demo mode is also forced on when the app runs on
+Streamlit Community Cloud.
+
+BID_INTEL_PUBLIC_UPLOAD=1 opens the demo up: visitors can upload their own bid and the LLM runs for them.
+That spends the owner's model quota, so it is off unless explicitly set.
 """
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import os
@@ -20,25 +24,48 @@ import pandas as pd
 import streamlit as st
 
 
-def _demo_mode() -> bool:
-    """Read-only public demo: BID_INTEL_DEMO in the environment or in Streamlit secrets (Community Cloud),
-    and always when running on Streamlit Community Cloud (apps live under /mount/src), so a public
-    deployment is safe even if the setting is forgotten."""
-    def truthy(v) -> bool:
-        return str(v).strip().lower() in ("1", "true", "yes", "on")
-    if truthy(os.environ.get("BID_INTEL_DEMO", "")):
+def _truthy(v) -> bool:
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _setting(name: str) -> bool:
+    """A flag from the environment or from Streamlit secrets (Community Cloud)."""
+    if _truthy(os.environ.get(name, "")):
         return True
     try:
-        if truthy(st.secrets.get("BID_INTEL_DEMO", "")):
-            return True
+        return _truthy(st.secrets.get(name, ""))
     except Exception:  # no secrets file configured
-        pass
+        return False
+
+
+def _demo_mode() -> bool:
+    """Public demo: BID_INTEL_DEMO in the environment or in Streamlit secrets, and always when running on
+    Streamlit Community Cloud (apps live under /mount/src), so a public deployment is safe even if the
+    setting is forgotten."""
+    if _setting("BID_INTEL_DEMO"):
+        return True
     return Path(__file__).resolve().as_posix().startswith("/mount/src/")
 
 
+def _upload_password() -> str:
+    """Shared passphrase that unlocks uploading. No password set means no uploading."""
+    try:
+        from_secrets = str(st.secrets.get("BID_INTEL_UPLOAD_PASSWORD", "") or "")
+    except Exception:
+        from_secrets = ""
+    return (os.environ.get("BID_INTEL_UPLOAD_PASSWORD", "") or from_secrets).strip()
+
+
 DEMO = _demo_mode()
-if DEMO:  # set before bid_intel is imported, so no LLM or tracing client is ever created
-    os.environ["BID_INTEL_LLM"] = "off"
+UPLOAD_PASSWORD = _upload_password()
+
+# Generous, but not unbounded: Community Cloud gives the app a small amount of memory, and one
+# oversized upload takes the instance down for everybody.
+MAX_FILE_MB = 50
+MAX_FILES = 10
+
+if DEMO:  # set before bid_intel is imported, so no client is created that should not be
+    # Strangers' documents should not be shipped to a tracing backend.
     os.environ["BID_INTEL_TRACING"] = "off"
 
 # Render something immediately: importing the search stack (Chroma, ONNX, LangGraph) and building the index
@@ -48,8 +75,50 @@ _booting = st.empty()
 _booting.info("**Starting up...** loading the search engine. After a restart the first visit takes 1-3 minutes "
               "while the embedding model loads and the bid documents are indexed.", icon=":material/hourglass_top:")
 
-from bid_intel import llm, observability, service  # noqa: E402
+from bid_intel import llm, observability, quota, service  # noqa: E402
 from bid_intel.agents import dedupe_parts  # noqa: E402
+
+
+def signed_in() -> bool:
+    return bool(st.session_state.get("authed"))
+
+
+def sign_in_box() -> None:
+    """Passphrase gate for uploading.
+
+    A shared passphrase rather than accounts: there is one owner, the only
+    thing behind the gate is "may spend my model quota", and a user table
+    would be more to get wrong than it is worth.
+    """
+    if not UPLOAD_PASSWORD:
+        st.sidebar.caption("Uploading is disabled on this deployment.")
+        return
+
+    if signed_in():
+        st.sidebar.success("Signed in - you can upload bids.", icon=":material/lock_open:")
+        if st.sidebar.button("Sign out", icon=":material/logout:"):
+            st.session_state.authed = False
+            st.rerun()
+        return
+
+    with st.sidebar:
+        st.markdown("##### Sign in to upload")
+        st.caption("Browsing and searching need no sign-in. Uploading does, because it runs the AI "
+                   "models on the owner's account.")
+        with st.form("signin", clear_on_submit=True):
+            entered = st.text_input("Access passphrase", type="password")
+            if st.form_submit_button("Sign in", icon=":material/login:"):
+                tries = st.session_state.get("signin_tries", 0)
+                if tries >= 6:
+                    st.error("Too many attempts. Reload the page to try again.")
+                # compare_digest so a wrong guess takes the same time as a right one
+                elif hmac.compare_digest(entered.strip(), UPLOAD_PASSWORD):
+                    st.session_state.authed = True
+                    st.session_state.signin_tries = 0
+                    st.rerun()
+                else:
+                    st.session_state.signin_tries = tries + 1
+                    st.error("That passphrase is not right.")
 
 REPO_URL = "https://github.com/MayankSinghMewari/bid-intel"
 ROOT = Path(__file__).resolve().parent
@@ -170,9 +239,16 @@ with st.sidebar:
     st.markdown("**Status**")
     st.markdown(f":material/check_circle: Search ready · {chunks} passages indexed")
     provider = llm.provider()
-    if DEMO:
-        st.info("Public demo: AI writing is switched off on purpose. Answers come from the verified facts and "
-                "the documents themselves.", icon=":material/info:")
+    if DEMO and not signed_in():
+        st.info("Public demo: AI writing is off until you sign in. Answers come from the verified facts and "
+                "the documents themselves, with a citation on each.", icon=":material/info:")
+    elif DEMO:
+        use = quota.usage()
+        st.markdown(f":material/bolt: AI calls today · {use['llm_calls']}/{use['llm_limit']}")
+        st.markdown(f":material/upload_file: Uploads today · {use['uploads']}/{use['upload_limit']}")
+        if quota.llm_calls_left() == 0:
+            st.warning("The day's AI budget is used up. Answers fall back to the documents until "
+                       "midnight UTC.", icon=":material/hourglass:")
     elif provider and not llm.breaker_reason():
         model = llm.GEMINI_MODEL if provider == "gemini" else llm.MODEL
         st.markdown(f":material/smart_toy: AI answers on · {model}")
@@ -201,15 +277,28 @@ _booting.empty()  # ready: remove the start-up notice
 st.title("Bid Document Analyzer")
 st.markdown("Explore real public tenders: see the **key facts** the AI agents extracted, **search** every "
             "document, and **ask questions**. Every answer shows the document and page it came from.")
-if DEMO:
-    st.info(f"**Public read-only demo.** AI writing and uploads are off here, so answers come from the verified "
-            f"facts and the documents. The full version with AI answers is on [GitHub]({REPO_URL}).",
-            icon=":material/visibility:")
+sign_in_box()
+
+# The LLM flag is read at call time, so it can follow the session: anonymous visitors get cited
+# extractive answers, signed-in ones get AI-written answers on the owner's quota. (Streamlit shares one
+# process across sessions, so this is set per script run rather than once at import.)
+if DEMO and not (signed_in() and quota.llm_calls_left() > 0):
+    os.environ["BID_INTEL_LLM"] = "off"
+elif DEMO:
+    os.environ.pop("BID_INTEL_LLM", None)
+
+if DEMO and not signed_in():
+    st.info(f"**Public demo.** Answers come from the verified facts and the documents themselves, with a "
+            f"citation on every one. Sign in on the left to upload your own bid and turn on AI-written "
+            f"answers. Code on [GitHub]({REPO_URL}).", icon=":material/visibility:")
+elif DEMO:
+    st.success("**Signed in.** AI answers are on and you can upload a bid under *Add a bid*.",
+               icon=":material/lock_open:")
 
 TAB_LABELS = [":material/fact_check: Key facts", ":material/search: Search documents",
               ":material/forum: Ask a question", ":material/upload_file: Add a bid",
               ":material/insights: How well it works"]
-if DEMO:
+if DEMO and not signed_in():
     TAB_LABELS.remove(":material/upload_file: Add a bid")
 tabs = dict(zip(TAB_LABELS, st.tabs(TAB_LABELS)))
 tab_facts = tabs[":material/fact_check: Key facts"]
@@ -436,10 +525,39 @@ if tab_add is not None:
     with tab_add:
         st.markdown("Upload the files of **one** bid (portal page, RFP, addendums, spec sheets, affidavits). "
                     "They are saved as a new bid, indexed, and read by the AI agents. No code changes needed.")
+        if DEMO:
+            left = quota.uploads_left()
+            st.warning(
+                f"**{left} of {quota.upload_limit()} uploads left today.** Up to **{MAX_FILES} files**, "
+                f"**{MAX_FILE_MB}MB** each. Anything you upload here is visible to other visitors and is "
+                "wiped when the app restarts, so do not upload anything confidential.",
+                icon=":material/warning:")
         new_id = st.text_input("Name for this bid", placeholder="e.g. Bid3")
         files = st.file_uploader("Bid documents (PDF or HTML)", type=["pdf", "html", "htm"],
                                  accept_multiple_files=True)
-        if st.button("Index and extract", icon=":material/rocket_launch:", disabled=not (new_id and files)):
+
+        too_many = files is not None and len(files) > MAX_FILES
+        oversized = [f.name for f in (files or []) if f.size > MAX_FILE_MB * 1024 * 1024]
+        if too_many:
+            st.error(f"That is {len(files)} files; the limit is {MAX_FILES}.")
+        if oversized:
+            st.error(f"Over {MAX_FILE_MB}MB: {', '.join(oversized[:4])}")
+
+        blocked = too_many or bool(oversized)
+        if st.button("Index and extract", icon=":material/rocket_launch:",
+                     disabled=blocked or not (new_id and files)):
+            # The tab is hidden without a sign-in, but check again here: hiding a control is not a
+            # permission check, and this one spends money.
+            if DEMO and not signed_in():
+                st.error("Sign in on the left to upload.")
+                st.stop()
+            if DEMO and quota.uploads_left() <= 0:
+                st.error(f"The demo accepts {quota.upload_limit()} upload per day and today's is used. "
+                         "The counter resets at midnight UTC. Run it locally from the repo for more.")
+                st.stop()
+            if DEMO:
+                # Count before the work starts: a failed run still costs model calls.
+                quota.record_upload()
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", new_id):
                 st.error("Use letters, digits, '-' or '_' only (max 40 characters).")
             elif (service.FOLDERS / new_id).exists():

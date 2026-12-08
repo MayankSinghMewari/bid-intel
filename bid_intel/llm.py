@@ -63,7 +63,10 @@ def provider() -> str | None:
 def _complete(system: str, user: str, max_tokens: int = 2048, schema: type | None = None,
               timeout_s: int = 30) -> dict:
     """LLM call wrapped in a Langfuse generation (model, prompt, output, tokens); see _call()."""
-    from . import observability
+    from . import observability, quota
+    # Every call goes through here, so this is the one place the daily budget
+    # can be counted without threading a counter through the agents.
+    quota.record_llm_call()
     model = GEMINI_MODEL if provider() == "gemini" else MODEL
     name = "extract-fields" if schema else "generate-text"  # stable, verb-first; context comes from the parent
     with observability.generation(name, model, [{"role": "system", "content": system},
